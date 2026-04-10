@@ -1,0 +1,187 @@
+version: "1.0.0"
+env_id: "cloud-security-auditor-v1"
+description: >
+  An RL environment where agents act as cloud infrastructure security auditors.
+  26 violation types across encryption, IAM, network exposure, container security,
+  and FinOps cost optimization. Dynamic violation injection per episode prevents
+  memorisation. Two-step episodes with intermediate triage feedback.
+  Rewards in (0.01, 0.99) with partial credit and false-positive penalty.
+author: "Team Prime"
+
+# ── Task Definitions ─────────────────────────────────────────────────────────
+tasks:
+  - id: "easy"
+    name: "Terraform & Dockerfile Basic Security Audit"
+    description: >
+      11-violation pool: unencrypted S3, missing cost tags, Docker latest tag,
+      public ACLs, hardcoded credentials, open security groups.
+      5–9 active violations per episode.
+    difficulty: "easy"
+    violation_pool_size: 11
+    active_violations_range: [5, 9]
+
+  - id: "medium"
+    name: "Kubernetes & Container Security Audit"
+    description: >
+      8-violation pool: missing CPU/memory limits, root containers, exposed
+      NodePorts, missing health probes, privileged mode, network policies.
+      4–6 active violations per episode.
+    difficulty: "medium"
+    violation_pool_size: 8
+    active_violations_range: [4, 6]
+
+  - id: "hard"
+    name: "Advanced Cross-File IAM & Configuration Audit"
+    description: >
+      7-violation pool: IAM privilege escalation, mismatched Terraform variables,
+      plaintext K8s secrets, overly permissive roles, cross-account trust,
+      missing state locks, unrotated credentials.
+      5–7 active violations per episode.
+    difficulty: "hard"
+    violation_pool_size: 7
+    active_violations_range: [5, 7]
+
+# ── Interface Specification ──────────────────────────────────────────────────
+observation_type: "text"
+action_type: "json"
+reward_range: [0.01, 0.99]
+episode_steps: 2
+
+# ── Multi-Step Episode Flow ──────────────────────────────────────────────────
+step_descriptions:
+  step_1:
+    name: "Triage"
+    description: >
+      Agent identifies suspicious IaC files and violation categories from the code.
+      Returns intermediate reward (F1 score on file/category identification)
+      and actionable feedback (which claims were confirmed/rejected).
+      terminated=False — episode continues to step 2.
+    action_type: "TriageAction"
+  step_2:
+    name: "Audit"
+    description: >
+      Agent submits full violation report with specific violation types,
+      file names, line numbers, and fix code. Enhanced observation includes
+      triage feedback from step 1.
+      terminated=True — episode ends, final grading applied.
+    action_type: "AuditAction"
+
+# Triage action schema (Step 1)
+triage_action_schema:
+  type: "object"
+  required: ["suspicious_files", "suspected_categories", "reasoning"]
+  properties:
+    suspicious_files:
+      type: "array"
+      items:
+        type: "string"
+      description: "File names the agent suspects contain violations"
+    suspected_categories:
+      type: "array"
+      items:
+        type: "string"
+        enum:
+          - "encryption_at_rest"
+          - "cost_optimization"
+          - "container_security"
+          - "network_exposure"
+          - "logging_monitoring"
+          - "iam_permissions"
+          - "resource_limits"
+          - "configuration_management"
+      description: "Violation categories the agent suspects are present"
+    reasoning:
+      type: "string"
+      description: "Brief explanation of suspicions"
+
+# Audit action schema (Step 2)
+action_schema:
+  type: "object"
+  required: ["violations", "security_posture_score", "explanation"]
+  properties:
+    violations:
+      type: "array"
+      items:
+        type: "object"
+        required: ["violation_type", "file_name", "line_number", "suggested_fix_code"]
+        properties:
+          violation_type:
+            type: "string"
+            description: "Short keyword/category of the IaC violation"
+          file_name:
+            type: "string"
+            description: "IaC file where the violation occurs"
+          line_number:
+            type: "integer"
+            description: "Line number of the violation"
+          suggested_fix_code:
+            type: "string"
+            description: "Exact IaC code snippet to fix the violation"
+    security_posture_score:
+      type: "number"
+      minimum: 0.01
+      maximum: 0.99
+      description: "Agent self-assessed security posture score"
+    explanation:
+      type: "string"
+      description: "Human-readable audit summary"
+
+# ── Randomization ────────────────────────────────────────────────────────────
+randomization: >
+  Violation-level: a random subset of misconfigurations is injected each episode
+  via select_violations(). Presentation-level: file order, decoy comments,
+  and whitespace are shuffled per episode_seed to prevent memorisation.
+
+# ── REST Endpoints (OpenEnv spec) ────────────────────────────────────────────
+endpoints:
+  health:
+    method: GET
+    path: /health
+    description: "Returns HTTP 200 with {status: ok, tasks_loaded: [...]}. Used by the automated ping check."
+  spec:
+    method: GET
+    path: /spec
+    description: "Returns static environment metadata (this file as JSON)."
+  reset:
+    method: POST
+    path: /reset
+    body:
+      task: "string — one of: easy | medium | hard"
+    description: "Resets the environment. Returns observation text + info.active_violations list."
+  step:
+    method: POST
+    path: /step
+    body:
+      task: "string"
+      action: "TriageAction (step 1) or AuditAction (step 2) JSON object"
+    description: >
+      Step 1: submits triage action → returns triage_reward, terminated=false, triage_feedback.
+      Step 2: submits audit action → returns final reward, terminated=true, score_breakdown.
+  state:
+    method: GET
+    path: /state
+    query_params:
+      task: "string"
+    description: "Returns full serialisable EnvState (step_count, active_violations, triage_completed, etc.)."
+  leaderboard:
+    method: GET
+    path: /leaderboard
+    description: "Returns scoring history with per-task best/avg statistics."
+
+# ── Baseline Script ──────────────────────────────────────────────────────────
+baseline_script: "inference.py"
+baseline_description: >
+  OpenAI-client-based baseline. For each task: reset() → LLM triage → step(triage)
+  → LLM audit (with feedback) → step(audit). Reports per-task triage + audit rewards.
+  Required env vars: API_BASE_URL, MODEL_NAME, HF_TOKEN.
+
+# ── HF Spaces Metadata ───────────────────────────────────────────────────────
+tags:
+  - openenv
+  - cloud-security
+  - iac-audit
+  - finops
+  - reinforcement-learning
+
+sdk: "docker"
+app_port: 7860
